@@ -1,5 +1,8 @@
 using JortPob.Common;
 using Microsoft.Data.Sqlite;
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text.Json.Nodes;
@@ -86,6 +89,234 @@ namespace JortPob.Tests
                 $"file size mismatch: expected={expected.Length} actual={actual.Length}");
             Assert.IsTrue(expected.SequenceEqual(actual),
                 "byte-by-byte mismatch between our SQLite splice and bench-sqlite reference");
+        }
+
+        /// <summary>
+        /// Times the LEGACY JortPob path (bnk2json decompile + JsonNode round-trip
+        /// + bnk2json recompile) against the NEW SQLite path (bnk2sqlite cached +
+        /// surgical Microsoft.Data.Sqlite splice + bnk-edit export) on the same
+        /// 30k-object smoke fixture, asserting both paths produce byte-identical
+        /// output and reporting per-phase timings + speedup.
+        ///
+        /// This is the C#-side end-to-end measurement of the rewwise refactor's
+        /// payoff for the JortPob-shaped workflow.
+        /// </summary>
+        [TestMethod]
+        public void BenchmarkLegacyVsSqlitePath()
+        {
+            if (!File.Exists(FixtureBnk))
+            {
+                Assert.Inconclusive("rewwise smoke fixture not present");
+                return;
+            }
+
+            string scratchDir = Path.Combine(Path.GetTempPath(), "jortpob-bench-legacy-vs-sqlite");
+            if (Directory.Exists(scratchDir)) { Directory.Delete(scratchDir, true); }
+            Directory.CreateDirectory(scratchDir);
+
+            // Generate the same N synthetic subgraphs both paths will splice in.
+            // Same generator the byte-equality test uses, so any difference comes
+            // strictly from the storage layer — not from object content.
+            var subgraphs = new NewSound[N];
+            uint wemSeq = 900_000_000u;
+            for (uint i = 0; i < N; i++) { subgraphs[i] = MakeNewSound(i, MasterMixerHash, wemSeq++); }
+
+            var legacy = MeasureLegacyPath(FixtureBnk, subgraphs, Path.Combine(scratchDir, "legacy"));
+            var modern = MeasureSqlitePath(FixtureBnk, FixtureDb, subgraphs, Path.Combine(scratchDir, "sqlite"));
+
+            // Byte-equality between the two paths — the comparison is only
+            // meaningful if both produce the same .bnk.
+            byte[] oldBytes = File.ReadAllBytes(legacy.outBnk);
+            byte[] newBytes = File.ReadAllBytes(modern.outBnk);
+            Assert.AreEqual(oldBytes.Length, newBytes.Length,
+                $"byte count mismatch: legacy={oldBytes.Length} sqlite={newBytes.Length}");
+            Assert.IsTrue(oldBytes.SequenceEqual(newBytes),
+                "byte-by-byte mismatch between legacy and SQLite paths");
+
+            // Persist results to a known path; MSTest's console capture is finicky.
+            string reportPath = Path.Combine(Path.GetTempPath(), "jortpob-bench-report.txt");
+            using (var w = new StreamWriter(reportPath, append: false))
+            {
+                w.WriteLine();
+                w.WriteLine($"=== LEGACY (bnk2json round-trip + JsonNode patch + bnk2json) — N={N} ===");
+                foreach (var (name, ms) in legacy.phases) { w.WriteLine($"  {name,-34} {ms,8} ms"); }
+                w.WriteLine($"  {"TOTAL",-34} {legacy.totalMs,8} ms");
+                w.WriteLine();
+                w.WriteLine($"=== SQLite (bnk2sqlite cached + Microsoft.Data.Sqlite splice + bnk-edit export) — N={N} ===");
+                foreach (var (name, ms) in modern.phases) { w.WriteLine($"  {name,-34} {ms,8} ms"); }
+                w.WriteLine($"  {"TOTAL",-34} {modern.totalMs,8} ms");
+                w.WriteLine();
+                double speedup = (double)legacy.totalMs / Math.Max(1, modern.totalMs);
+                w.WriteLine($"Speedup: {speedup:F2}× faster ({legacy.totalMs} ms → {modern.totalMs} ms)");
+                w.WriteLine();
+            }
+            // Also try Trace and Console for the test runner that actually shows them.
+            foreach (var line in File.ReadAllLines(reportPath)) { Console.WriteLine(line); Trace.WriteLine(line); }
+        }
+
+        private record PhaseRun(string outBnk, List<(string name, long ms)> phases, long totalMs);
+
+        private static PhaseRun MeasureLegacyPath(string smokeBnk, NewSound[] subgraphs, string workDir)
+        {
+            Directory.CreateDirectory(workDir);
+            string bnkCopy = Path.Combine(workDir, "smoke-large.bnk");
+            string unpackDir = Path.Combine(workDir, "smoke-large");
+            string jsonPath = Path.Combine(unpackDir, "soundbank.json");
+            string outputBnk = Path.Combine(workDir, "smoke-large.created.bnk");
+
+            var phases = new List<(string, long)>();
+            var totalSw = Stopwatch.StartNew();
+
+            // Phase 1: copy stock bnk + bnk2json decompile (this is what JortPob
+            // shells out to today on every build; it's the slow first half).
+            var sw = Stopwatch.StartNew();
+            File.Copy(smokeBnk, bnkCopy);
+            RunProcess(BnkToolPath("bnk2json.exe"), $"\"{bnkCopy}\"");
+            phases.Add(("bnk2json decompile", sw.ElapsedMilliseconds));
+
+            // Phase 2: read JSON file + JsonNode.Parse (the 50 MB allocation).
+            sw.Restart();
+            string jsonText = File.ReadAllText(jsonPath);
+            JsonNode? json = JsonNode.Parse(jsonText);
+            phases.Add(("read + JsonNode.Parse", sw.ElapsedMilliseconds));
+
+            // Phase 3: linear scan ~30k objects for the master mixer.
+            sw.Restart();
+            JsonArray hircObjects = json!["sections"]![1]!["body"]!["HIRC"]!["objects"]!.AsArray();
+            JsonNode? mixer = null;
+            foreach (var obj in hircObjects)
+            {
+                var h = obj?["id"]?["Hash"];
+                if (h != null && h.GetValue<uint>() == MasterMixerHash) { mixer = obj; break; }
+            }
+            Assert.IsNotNull(mixer, "master mixer not found in fixture");
+            phases.Add(("linear scan for mixer", sw.ElapsedMilliseconds));
+
+            // Phase 4: clone N×6 new objects, append, sort children, update counts.
+            sw.Restart();
+            JsonArray children = mixer["body"]!["ActorMixer"]!["children"]!["items"]!.AsArray();
+            foreach (var ns in subgraphs)
+            {
+                children.Add(ns.scId);
+                foreach (var obj in ns.objects)
+                {
+                    // DeepClone simulates the cost JortPob pays cloning template
+                    // objects to avoid mutating the canonical templates. Same
+                    // ballpark as cloning main_template.json's 6 entries.
+                    hircObjects.Add(obj.DeepClone());
+                }
+            }
+            SillyJsonUtils.SortUInt(children);
+            json["sections"]![1]!["body"]!["HIRC"]!["object_count"] = hircObjects.Count;
+            mixer["body"]!["ActorMixer"]!["children"]!["count"] = children.Count;
+            phases.Add(("clone + append + sort", sw.ElapsedMilliseconds));
+
+            // Phase 5: ToJsonString of the whole tree + write the 50 MB back to disk.
+            sw.Restart();
+            string newJsonText = json.ToJsonString();
+            File.WriteAllText(jsonPath, newJsonText);
+            phases.Add(("ToJsonString + write", sw.ElapsedMilliseconds));
+
+            // Phase 6: bnk2json recompile (the slow second half).
+            sw.Restart();
+            RunProcess(BnkToolPath("bnk2json.exe"), $"\"{unpackDir}\"");
+            phases.Add(("bnk2json recompile", sw.ElapsedMilliseconds));
+
+            totalSw.Stop();
+            return new PhaseRun(outputBnk, phases, totalSw.ElapsedMilliseconds);
+        }
+
+        private static PhaseRun MeasureSqlitePath(string smokeBnk, string smokeDb, NewSound[] subgraphs, string workDir)
+        {
+            Directory.CreateDirectory(workDir);
+            string workingDb = Path.Combine(workDir, "smoke.db");
+            string outputBnk = Path.Combine(workDir, "smoke.created.bnk");
+
+            var phases = new List<(string, long)>();
+            var totalSw = Stopwatch.StartNew();
+
+            // Phase 1: copy cached .db (or import if first run) — the import is
+            // the moral equivalent of bnk2json's decompile, but happens once
+            // per stock-bank-version, not per build.
+            var sw = Stopwatch.StartNew();
+            if (File.Exists(smokeDb)) { File.Copy(smokeDb, workingDb); }
+            else { RewwiseDb.ImportBnk(smokeBnk, workingDb, cacheable: false); }
+            phases.Add(("copy cached .db (warm)", sw.ElapsedMilliseconds));
+
+            // Phase 2: open + tx + SELECT mixer body + parse small JsonNode +
+            // INSERT N×6 rows + UPDATE mixer + COMMIT, all in one transaction.
+            sw.Restart();
+            using (var conn = RewwiseDb.Open(workingDb))
+            using (var tx = conn.BeginTransaction())
+            {
+                string mixerJson = RewwiseDb.SelectBodyJson(conn, MasterMixerHash);
+                JsonNode mixerBody = JsonNode.Parse(mixerJson)!;
+                JsonArray children = mixerBody["ActorMixer"]!["children"]!["items"]!.AsArray();
+                var (sectionOrd, nextOrd) = RewwiseDb.HircSectionAndNextOrd(tx);
+
+                foreach (var ns in subgraphs)
+                {
+                    children.Add(ns.scId);
+                    foreach (var obj in ns.objects)
+                    {
+                        var d = RewwiseDb.DescribeTemplateObject(obj);
+                        RewwiseDb.InsertHirc(tx, sectionOrd, nextOrd++,
+                                             d.idKind, d.idValue, d.idHash, d.label,
+                                             d.bodyKind, d.bodyType,
+                                             d.directParent, d.overrideBus,
+                                             d.bodyJson);
+                    }
+                }
+                SillyJsonUtils.SortUInt(children);
+                mixerBody["ActorMixer"]!["children"]!["count"] = children.Count;
+                RewwiseDb.UpdateBodyJson(tx, MasterMixerHash, mixerBody.ToJsonString());
+                tx.Commit();
+            }
+            phases.Add(("SQLite splice (mixer + INSERTs)", sw.ElapsedMilliseconds));
+
+            // Phase 3: bnk-edit export — reads .db rows in parallel, runs
+            // prepare_export + encode-once, writes final .bnk.
+            sw.Restart();
+            RewwiseDb.ExportBnk(workingDb, outputBnk);
+            phases.Add(("bnk-edit export", sw.ElapsedMilliseconds));
+
+            totalSw.Stop();
+            return new PhaseRun(outputBnk, phases, totalSw.ElapsedMilliseconds);
+        }
+
+        private static string BnkToolPath(string exe)
+        {
+            // Find <repo>/JortPob/Resources/tools/Bnk2Json/<exe> by walking up
+            // from the test assembly's location.
+            string dir = AppContext.BaseDirectory;
+            for (int i = 0; i < 10; i++)
+            {
+                string candidate = Path.Combine(dir, "JortPob", "Resources", "tools", "Bnk2Json", exe);
+                if (File.Exists(candidate)) { return candidate; }
+                var parent = Directory.GetParent(dir);
+                if (parent == null) { break; }
+                dir = parent.FullName;
+            }
+            throw new FileNotFoundException($"Could not locate {exe} under JortPob/Resources/tools/Bnk2Json");
+        }
+
+        private static void RunProcess(string exe, string args)
+        {
+            var psi = new ProcessStartInfo(exe, args)
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                WorkingDirectory = Path.GetDirectoryName(exe) ?? "",
+            };
+            using var p = Process.Start(psi)!;
+            p.WaitForExit();
+            if (p.ExitCode != 0)
+            {
+                string err = p.StandardError.ReadToEnd();
+                throw new InvalidOperationException($"{Path.GetFileName(exe)} exited {p.ExitCode}: {err}");
+            }
         }
 
         // -- bench `make_new_sound` ported to C# ---------------------------
