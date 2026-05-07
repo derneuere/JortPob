@@ -12,6 +12,7 @@
     <PackageReference Include="FFMpegCore" />
     <PackageReference Include="gfoidl.Base64" />
     <PackageReference Include="Microsoft-WindowsAPICodePack-Shell" />
+    <PackageReference Include="Microsoft.Data.Sqlite" />
     <PackageReference Include="Mutagen.Bethesda.Core" />
     <PackageReference Include="Mutagen.Bethesda.Kernel" />
     <PackageReference Include="Mutagen.Bethesda.Skyrim" />

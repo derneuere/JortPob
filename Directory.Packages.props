@@ -8,6 +8,7 @@
     <PackageVersion Include="FFMpegCore" Version="5.4.0" />
     <PackageVersion Include="gfoidl.Base64" Version="2.0.0" />
     <PackageVersion Include="Microsoft-WindowsAPICodePack-Shell" Version="1.1.5" />
+    <PackageVersion Include="Microsoft.Data.Sqlite" Version="10.0.7" />
     <PackageVersion Include="Moq" Version="4.20.72" />
     <PackageVersion Include="Mutagen.Bethesda.Core" Version="0.53.1" />
     <PackageVersion Include="Mutagen.Bethesda.Kernel" Version="0.53.1" />
