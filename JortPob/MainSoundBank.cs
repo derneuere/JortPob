@@ -111,7 +111,7 @@ namespace JortPob
                 cmd.CommandText = "SELECT body_json FROM sections WHERE magic = 'BKHD' LIMIT 1";
                 string bkhdJson = (string)cmd.ExecuteScalar();
                 JsonNode bkhdBody = JsonNode.Parse(bkhdJson);
-                bankId = bkhdBody["BKHD"]["bank_id"].GetValue<uint>();
+                bankId = RewwiseDb.ReadUInt(bkhdBody["BKHD"]["bank_id"]);
             }
 
             /* Open the per-build db, splice in new objects, commit. */

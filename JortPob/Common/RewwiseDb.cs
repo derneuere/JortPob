@@ -332,7 +332,7 @@ namespace JortPob.Common
          * stored type is exactly uint, which it usually isn't for int
          * literals. Read via ToJsonString so we don't care about the
          * underlying CLR slot. */
-        private static uint ReadUInt(JsonNode node)
+        public static uint ReadUInt(JsonNode node)
         {
             if (node == null) { return 0; }
             string raw = node.ToJsonString();
