@@ -267,7 +267,7 @@ namespace JortPob.Common
             else
             {
                 idKind = "Hash";
-                idHash = idNode["Hash"].GetValue<uint>();
+                idHash = ReadUInt(idNode["Hash"]);
                 idValue = idHash.ToString();
                 label = null;
             }
@@ -310,14 +310,14 @@ namespace JortPob.Common
             {
                 JsonNode dp = nbp["direct_parent_id"];
                 JsonNode ob = nbp["override_bus_id"];
-                if (dp != null) { directParent = dp.GetValue<uint>(); }
-                if (ob != null) { overrideBus = ob.GetValue<uint>(); }
+                if (dp != null) { directParent = ReadUInt(dp); }
+                if (ob != null) { overrideBus = ReadUInt(ob); }
             }
             else if (bodyKind == "Bus" || bodyKind == "AuxiliaryBus")
             {
                 JsonNode iv = bodyInner["initial_values"];
                 JsonNode ob = iv?["override_bus_id"];
-                if (ob != null) { overrideBus = ob.GetValue<uint>(); }
+                if (ob != null) { overrideBus = ReadUInt(ob); }
             }
 
             // body_json is the wrapper { kind: inner }.
@@ -325,6 +325,22 @@ namespace JortPob.Common
 
             return (idKind, idValue, idHash, label, bodyKind, bodyType,
                     directParent, overrideBus, bodyJson);
+        }
+
+        /* JsonNode stores a JSON number using whatever CLR type the writer
+         * picked (int, long, uint, etc.). GetValue<uint> only works if the
+         * stored type is exactly uint, which it usually isn't for int
+         * literals. Read via ToJsonString so we don't care about the
+         * underlying CLR slot. */
+        private static uint ReadUInt(JsonNode node)
+        {
+            if (node == null) { return 0; }
+            string raw = node.ToJsonString();
+            if (uint.TryParse(raw, out uint u)) { return u; }
+            // JSON numbers can be negative or larger than uint; coerce via long.
+            if (long.TryParse(raw, out long l)) { return (uint)l; }
+            // Fallback for trailing whitespace / formatting weirdness.
+            return (uint)node.GetValue<long>();
         }
     }
 }
