@@ -1,4 +1,5 @@
-﻿using JortPob.Common;
+using JortPob.Common;
+using Microsoft.Data.Sqlite;
 using Microsoft.Scripting.Utils;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -52,20 +53,28 @@ namespace JortPob
             return (int)snd.row;
         }
 
-        /* Generates and writes JSON, and copys wems to relevant directorys */
+        /* Generates and writes the SQLite .db for a vc###.bnk and copies wems
+         * to relevant directorys. The actual .bnk export happens in
+         * SoundManager.Write() via bnk-edit so it can run in parallel with
+         * the main + music banks.
+         *
+         * From-scratch write: we pull the per-object JSON shape from the
+         * existing bnk_template.json (which has BKHD + 5 template HIRC objs +
+         * attenuation + mixer + master) and translate each into one SQLite
+         * row. No JSON file is produced — the .db is the canonical artifact.
+         */
         public Dictionary<uint, string> WriteSources(int id)
         {
             Dictionary<uint, string> wemsToWrite = new();
 
             string dir = Path.Combine(Const.OUTPUT_PATH, "sd", "enus");
 
-            string bnkJsonPath = Path.Combine(dir, $"vc{id:D3}", $"soundbank.json");
-            string bnkRebuiltPath = Path.Combine(dir, $"vc{id:D3}.created.bnk");
+            string bnkDbPath = Path.Combine(dir, $"vc{id:D3}", "soundbank.db");
             string bnkPath = Path.Combine(dir, $"vc{id:D3}.bnk");
 
-            if(Const.DEBUG_REUSE_FILES && File.Exists(bnkJsonPath)) { return new(); } // if debug_reuse is on, skip if file already created
+            if(Const.DEBUG_REUSE_FILES && File.Exists(bnkPath)) { return new(); } // if debug_reuse is on, skip if file already created
 
-            JsonNode json = JsonNode.Parse(System.IO.File.ReadAllText(Utility.ResourcePath(@"sound\bnk_template.json")));
+            JsonNode json = JsonNode.Parse(File.ReadAllText(Utility.ResourcePath(@"sound\bnk_template.json")));
             JsonArray sections = json["sections"].AsArray();
             JsonNode BKHD = sections[0]["body"]["BKHD"];
             JsonNode HIRC = sections[1]["body"]["HIRC"];
@@ -131,24 +140,88 @@ namespace JortPob
                 events.Add(soundPlayEvent);
                 events.Add(soundStopEvent);
 
-                string wemSrcPath = sound.file;
-                string wemTgtPath = Path.Combine(dir, @$"wem\{sourceId.ToString("D9").Substring(0, 2)}\{sourceId:D9}.wem");
-                //Directory.CreateDirectory(Path.GetDirectoryName(wemTgtPath));
-                //if (File.Exists(wemTgtPath)) { File.Delete(wemTgtPath); }
-                //File.Copy(wemSrcPath, wemTgtPath);
-                if(!wemsToWrite.ContainsKey(sourceId)) { wemsToWrite.Add(sourceId, wemSrcPath); }
+                if (!wemsToWrite.ContainsKey(sourceId)) { wemsToWrite.Add(sourceId, sound.file); }
             }
 
-            objects.AddRange(sources);  // ordering of nodes matters a lot for this json
-            objects.AddRange(mixers);
-            objects.AddRange(events);
+            // ordering of nodes for from-scratch write: sources first, then
+            // mixers (att/mixer/master), then events. Mirrors the legacy
+            // JSON-style flow (objects.AddRange(sources/mixers/events)).
+            List<JsonNode> allObjects = new();
+            allObjects.AddRange(sources);
+            allObjects.AddRange(mixers);
+            allObjects.AddRange(events);
 
-            HIRC["object_count"] = objects.Count;                  // unsure if these fields matter or not
-            master["body"]["ActorMixer"]["children"]["count"] = master["body"]["ActorMixer"]["children"]["items"].AsArray().Count;
-            mixer["body"]["ActorMixer"]["children"]["count"] = mixer["body"]["ActorMixer"]["children"]["items"].AsArray().Count;
+            /* Write the .db from scratch. */
+            Directory.CreateDirectory(Path.GetDirectoryName(bnkDbPath));
+            RewwiseDb.DeleteDb(bnkDbPath);
 
-            Directory.CreateDirectory(Path.GetDirectoryName(bnkJsonPath));
-            File.WriteAllText(bnkJsonPath, json.ToJsonString());
+            using (var conn = RewwiseDb.Open(bnkDbPath))
+            {
+                /* Initialize schema and required PRAGMAs. bnk-edit refuses
+                 * to load a .db with the wrong application_id. */
+                using (var schemaCmd = conn.CreateCommand())
+                {
+                    schemaCmd.CommandText =
+                        "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;" +
+                        "CREATE TABLE IF NOT EXISTS sections (ord INTEGER PRIMARY KEY, magic TEXT NOT NULL, body_json TEXT);" +
+                        "CREATE TABLE IF NOT EXISTS hirc_objects (" +
+                        "  section_ord INTEGER NOT NULL REFERENCES sections(ord)," +
+                        "  ord INTEGER NOT NULL," +
+                        "  id_kind TEXT NOT NULL CHECK (id_kind IN ('String','Hash'))," +
+                        "  id_value TEXT NOT NULL," +
+                        "  id_hash INTEGER NOT NULL," +
+                        "  label TEXT," +
+                        "  body_kind TEXT NOT NULL," +
+                        "  body_type INTEGER NOT NULL," +
+                        "  direct_parent INTEGER," +
+                        "  override_bus INTEGER," +
+                        "  body_json TEXT NOT NULL," +
+                        "  PRIMARY KEY (section_ord, ord));" +
+                        "CREATE INDEX IF NOT EXISTS hirc_by_id_hash ON hirc_objects(id_hash);" +
+                        "CREATE INDEX IF NOT EXISTS hirc_by_label ON hirc_objects(label);" +
+                        "CREATE INDEX IF NOT EXISTS hirc_by_kind ON hirc_objects(body_kind);" +
+                        "CREATE INDEX IF NOT EXISTS hirc_by_parent ON hirc_objects(direct_parent);" +
+                        "CREATE TABLE IF NOT EXISTS wems (id INTEGER PRIMARY KEY, payload BLOB NOT NULL);";
+                    schemaCmd.ExecuteNonQuery();
+                }
+                using (var pragmaCmd = conn.CreateCommand())
+                {
+                    pragmaCmd.CommandText = $"PRAGMA application_id = {RewwiseDb.APPLICATION_ID}; PRAGMA user_version = {RewwiseDb.SCHEMA_VERSION};";
+                    pragmaCmd.ExecuteNonQuery();
+                }
+
+                using var tx = conn.BeginTransaction();
+                /* sections row 0: BKHD with body_json. */
+                JsonNode bkhdWrap = new JsonObject { ["BKHD"] = BKHD.DeepClone() };
+                using (var secCmd = conn.CreateCommand())
+                {
+                    secCmd.Transaction = tx;
+                    secCmd.CommandText = "INSERT INTO sections(ord, magic, body_json) VALUES (0, 'BKHD', $b)";
+                    secCmd.Parameters.AddWithValue("$b", bkhdWrap.ToJsonString());
+                    secCmd.ExecuteNonQuery();
+                }
+                /* sections row 1: HIRC marker (body_json NULL — its rows live
+                 * in hirc_objects). */
+                using (var secCmd = conn.CreateCommand())
+                {
+                    secCmd.Transaction = tx;
+                    secCmd.CommandText = "INSERT INTO sections(ord, magic, body_json) VALUES (1, 'HIRC', NULL)";
+                    secCmd.ExecuteNonQuery();
+                }
+
+                long ord = 0;
+                foreach (JsonNode obj in allObjects)
+                {
+                    var d = RewwiseDb.DescribeTemplateObject(obj);
+                    RewwiseDb.InsertHirc(tx, sectionOrd: 1, ord: ord++,
+                                         d.idKind, d.idValue, d.idHash, d.label,
+                                         d.bodyKind, d.bodyType,
+                                         d.directParent, d.overrideBus,
+                                         d.bodyJson);
+                }
+
+                tx.Commit();
+            }
 
             return wemsToWrite;
         }
