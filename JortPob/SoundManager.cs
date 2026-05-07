@@ -186,20 +186,15 @@ namespace JortPob
                 {
                     string bnkDir = Path.Combine(Const.OUTPUT_PATH, "sd", "enus", $"vc{bankInfo.id:D3}");
                     string bnkPath = $@"{bnkDir}.bnk";
-                    string bnkRebuiltPath = $@"{bnkDir}.created.bnk";
+                    string bnkDbPath = Path.Combine(bnkDir, "soundbank.db");
 
                     if(Const.DEBUG_REUSE_FILES && File.Exists(bnkPath)) { Lort.TaskIterate(); return; } // if debug_reuse is on, skip if file already created
 
-                    ProcessStartInfo startInfo = new(Utility.ResourcePath(@"tools\Bnk2Json\bnk2json.exe"), $"\"{bnkDir}\"")
-                    {
-                        WorkingDirectory = Utility.ResourcePath(@"tools\Bnk2Json"),
-                        UseShellExecute = false,
-                        CreateNoWindow = true
-                    };
-                    Utility.ExecuteProcess(startInfo, false);
-
-                    if (File.Exists(bnkPath)) { File.Delete(bnkPath); }
-                    File.Move(bnkRebuiltPath, bnkPath);
+                    /* SoundBank.WriteSources() already wrote the .db
+                     * directly. Run bnk-edit export to produce the .bnk —
+                     * one subprocess per bank instead of bnk2json's
+                     * decompile-then-recompile cycle. */
+                    RewwiseDb.ExportBnk(bnkDbPath, bnkPath);
                     Lort.TaskIterate();
                 });
             });
