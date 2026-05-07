@@ -59,6 +59,13 @@ namespace JortPob.Common
             return hash;
         }
 
+        /* Wwise / rewwise variant: lowercases ASCII first then FNV-1 32-bit.
+         * Matches `wwise_format::create_hash`. */
+        public static uint FNV1_32_String(string s)
+        {
+            return FNV1_32(System.Text.Encoding.ASCII.GetBytes(s.ToLowerInvariant()));
+        }
+
         /* Try to split a piece of text on punctuation to fit within the max size of a subtitle in Elden Ring */
         public static List<string> CivilizedSplit(string text)
         {
